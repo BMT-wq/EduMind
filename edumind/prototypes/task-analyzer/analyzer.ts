@@ -1,51 +1,57 @@
+import 'dotenv/config'; // Đọc .env (GEMINI_API_KEY, GEMINI_MODEL) khi chạy từ thư mục prototype
 import { GoogleGenAI } from '@google/genai';
 import { TaskAnalysisSchema, type TaskAnalysis } from './schema.js';
-import {
-  RETRY_NOTE,
-  SYSTEM_PROMPT,
-  formatUserPrompt,
-  type AnalyzeInput,
-} from './prompt.js';
+import { RETRY_NOTE, SYSTEM_PROMPT, buildUserPrompt, type TaskInput } from './prompt.js';
 
-const TIMEOUT_MS = 10_000;
-const MAX_ATTEMPTS = 2; // 1 lần gọi + 1 lần retry khi sai format
+const TIMEOUT_MS = 10_000; // NFR-REL-01: quá 10s coi như thất bại để chuyển fallback
+const MAX_ATTEMPTS = 2; // 1 lần gọi + 1 lần retry
 const MODEL = process.env.GEMINI_MODEL ?? 'gemini-2.5-flash';
 
-export type AnalysisErrorCode =
-  | 'MISSING_API_KEY'
+export type AnalyzerErrorType =
   | 'TIMEOUT'
-  | 'API_ERROR'
-  | 'INVALID_FORMAT';
+  | 'EMPTY_RESPONSE'
+  | 'INVALID_JSON'
+  | 'SCHEMA_MISMATCH'
+  | 'PROVIDER_ERROR';
 
-export interface AnalysisError {
-  code: AnalysisErrorCode;
-  /** Thông điệp an toàn để hiển thị cho sinh viên. */
-  message: string;
-  /** Chi tiết kỹ thuật cho log. */
-  details?: string;
+/** Log tối thiểu để đánh giá prototype (tương ứng các cột của ai_interaction_logs sau này). */
+export interface AnalyzerLog {
+  status: 'VALIDATED' | 'FAILED';
+  attempts: number;
+  latencyMs: number;
+  model: string;
 }
 
-export type AnalyzeResult =
-  | { ok: true; data: TaskAnalysis; attempts: number }
-  | { ok: false; error: AnalysisError; attempts: number };
+export type AnalyzerOutcome =
+  | { ok: true; data: TaskAnalysis; log: AnalyzerLog }
+  | {
+      ok: false;
+      errorType: AnalyzerErrorType;
+      errorMessage: string;
+      /** Đầu ra thô của LLM (nếu có) để debug/đo lường, không hiển thị trực tiếp cho user. */
+      rawOutput?: string;
+      log: AnalyzerLog;
+    };
 
-async function callModel(ai: GoogleGenAI, userPrompt: string): Promise<string> {
-  const response = await ai.models.generateContent({
-    model: MODEL,
-    contents: userPrompt,
-    config: {
-      systemInstruction: SYSTEM_PROMPT,
-      temperature: 0.4,
-      responseMimeType: 'application/json',
-      abortSignal: AbortSignal.timeout(TIMEOUT_MS),
-    },
-  });
-  return response.text ?? '';
-}
+type ParseResult =
+  | { ok: true; data: TaskAnalysis }
+  | { ok: false; errorType: 'EMPTY_RESPONSE' | 'INVALID_JSON' | 'SCHEMA_MISMATCH'; errorMessage: string; rawOutput?: string };
 
-function parseAnalysis(raw: string): { ok: true; data: TaskAnalysis } | { ok: false; error: AnalysisError } {
-  // Gemini đôi khi vẫn bọc JSON trong markdown dù đã yêu cầu json thuần.
-  const cleaned = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+/**
+ * Tầng phòng thủ 1: LLM là nguồn dữ liệu không đáng tin.
+ * Làm sạch markdown, parse JSON, rồi bắt buộc validate bằng Zod.
+ */
+export function parseModelOutput(raw: string): ParseResult {
+  // Gemini đôi khi vẫn bọc ```json ... ``` dù prompt cấm.
+  const cleaned = raw
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/, '')
+    .trim();
+
+  if (!cleaned) {
+    return { ok: false, errorType: 'EMPTY_RESPONSE', errorMessage: 'AI trả về nội dung rỗng.' };
+  }
 
   let json: unknown;
   try {
@@ -53,90 +59,114 @@ function parseAnalysis(raw: string): { ok: true; data: TaskAnalysis } | { ok: fa
   } catch {
     return {
       ok: false,
-      error: { code: 'INVALID_FORMAT', message: 'AI trả về dữ liệu không phải JSON.' },
+      errorType: 'INVALID_JSON',
+      errorMessage: 'AI trả về dữ liệu không phải JSON hợp lệ.',
+      rawOutput: raw,
     };
   }
 
-  const result = TaskAnalysisSchema.safeParse(json);
-  if (!result.success) {
+  const parsed = TaskAnalysisSchema.safeParse(json);
+  if (!parsed.success) {
     return {
       ok: false,
-      error: {
-        code: 'INVALID_FORMAT',
-        message: 'AI trả về sai cấu trúc nhiệm vụ.',
-        details: result.error.issues
-          .slice(0, 3)
-          .map((issue) => `${issue.path.join('.')}: ${issue.message}`)
-          .join(' | '),
-      },
+      errorType: 'SCHEMA_MISMATCH',
+      errorMessage: `AI trả về sai cấu trúc nhiệm vụ: ${parsed.error.issues
+        .slice(0, 3)
+        .map((issue) => `${issue.path.join('.')}: ${issue.message}`)
+        .join(' | ')}`,
+      rawOutput: raw,
     };
   }
-  return { ok: true, data: result.data };
+
+  return { ok: true, data: parsed.data };
 }
 
-function classifyException(error: unknown): AnalysisError {
+function isTimeout(error: unknown): boolean {
   const name = typeof error === 'object' && error !== null && 'name' in error ? String(error.name) : '';
   const message = error instanceof Error ? error.message : String(error);
-
-  if (name === 'TimeoutError' || name === 'AbortError' || /timeout|abort/i.test(message)) {
-    return {
-      code: 'TIMEOUT',
-      message: `AI phân tích quá ${TIMEOUT_MS / 1000} giây.`,
-      details: message,
-    };
-  }
-  return {
-    code: 'API_ERROR',
-    message: 'Không gọi được dịch vụ AI.',
-    details: message,
-  };
+  return name === 'TimeoutError' || name === 'AbortError' || /timeout|abort/i.test(message);
 }
 
 /**
  * Phân tích mô tả bài tập thành các bước + thời lượng.
- * Không bao giờ throw: mọi lỗi trả về dạng có cấu trúc để UI chuyển sang nhập tay (NFR-REL-01).
+ * Không bao giờ throw: mọi lỗi trả về AnalyzerOutcome để UI chuyển sang nhập tay (NFR-REL-01).
  */
-export async function analyzeTask(input: AnalyzeInput): Promise<AnalyzeResult> {
-  const apiKey = process.env.GEMINI_API_KEY ?? process.env.GOOGLE_API_KEY;
+export async function analyzeTask(input: TaskInput): Promise<AnalyzerOutcome> {
+  const startedAt = performance.now();
+  const elapsed = () => Math.round(performance.now() - startedAt);
+  const fail = (
+    errorType: AnalyzerErrorType,
+    errorMessage: string,
+    attempts: number,
+    rawOutput?: string,
+  ): AnalyzerOutcome => ({
+    ok: false,
+    errorType,
+    errorMessage,
+    ...(rawOutput !== undefined ? { rawOutput } : {}),
+    log: { status: 'FAILED', attempts, latencyMs: elapsed(), model: MODEL },
+  });
+
+  const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
-    return {
-      ok: false,
-      attempts: 0,
-      error: {
-        code: 'MISSING_API_KEY',
-        message: 'Chưa cấu hình API key cho AI Task Analyzer.',
-      },
-    };
+    return fail('PROVIDER_ERROR', 'Chưa cấu hình GEMINI_API_KEY trong file .env.', 0);
   }
 
   const ai = new GoogleGenAI({ apiKey });
-  const userPrompt = formatUserPrompt(input);
-  let lastFormatError: AnalysisError | undefined;
+  const basePrompt = buildUserPrompt(input);
+  let lastError: { errorType: AnalyzerErrorType; errorMessage: string; rawOutput?: string } | undefined;
 
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-    const prompt = attempt === 1 ? userPrompt : userPrompt + RETRY_NOTE;
+    // Chỉ nhắc lại format khi lần trước lỗi định dạng; lỗi mạng thì gửi lại nguyên prompt.
+    const needsFormatHint =
+      lastError?.errorType === 'EMPTY_RESPONSE' ||
+      lastError?.errorType === 'INVALID_JSON' ||
+      lastError?.errorType === 'SCHEMA_MISMATCH';
+    const contents = needsFormatHint ? basePrompt + RETRY_NOTE : basePrompt;
 
     let raw: string;
     try {
-      raw = await callModel(ai, prompt);
+      const response = await ai.models.generateContent({
+        model: MODEL,
+        contents,
+        config: {
+          systemInstruction: SYSTEM_PROMPT,
+          temperature: 0.4,
+          responseMimeType: 'application/json',
+          abortSignal: AbortSignal.timeout(TIMEOUT_MS), // hard timeout cho từng lần gọi
+        },
+      });
+      raw = response.text ?? '';
     } catch (error) {
-      // Lỗi mạng/timeout: retry chỉ làm chậm fallback, nên trả lỗi ngay.
-      return { ok: false, error: classifyException(error), attempts: attempt };
+      const timeout = isTimeout(error);
+      lastError = {
+        errorType: timeout ? 'TIMEOUT' : 'PROVIDER_ERROR',
+        errorMessage: timeout
+          ? `AI phân tích quá ${TIMEOUT_MS / 1000} giây.`
+          : `Không gọi được dịch vụ AI: ${error instanceof Error ? error.message : String(error)}`,
+      };
+      // Timeout không retry: chờ thêm 10s nữa chỉ làm chậm fallback.
+      if (timeout) return fail(lastError.errorType, lastError.errorMessage, attempt);
+      continue;
     }
 
-    const parsed = parseAnalysis(raw);
+    const parsed = parseModelOutput(raw);
     if (parsed.ok) {
-      return { ok: true, data: parsed.data, attempts: attempt };
+      return {
+        ok: true,
+        data: parsed.data,
+        log: { status: 'VALIDATED', attempts: attempt, latencyMs: elapsed(), model: MODEL },
+      };
     }
-    lastFormatError = parsed.error;
+
+    lastError = parsed;
   }
 
-  return {
-    ok: false,
-    error: lastFormatError ?? {
-      code: 'INVALID_FORMAT',
-      message: 'AI trả về sai cấu trúc nhiệm vụ.',
-    },
-    attempts: MAX_ATTEMPTS,
-  };
+  // Đã retry hết lượt mà vẫn lỗi → trả object có cấu trúc, không throw.
+  return fail(
+    lastError?.errorType ?? 'PROVIDER_ERROR',
+    lastError?.errorMessage ?? 'Không phân tích được nhiệm vụ.',
+    MAX_ATTEMPTS,
+    lastError?.rawOutput,
+  );
 }

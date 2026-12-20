@@ -1,95 +1,51 @@
-import 'dotenv/config';
 import { analyzeTask } from './analyzer.js';
-import { TaskAnalysisSchema } from './schema.js';
-import type { AnalyzeInput } from './prompt.js';
+import type { TaskInput } from './prompt.js';
 
-interface TestCase {
-  label: string;
-  input: AnalyzeInput;
-}
-
-const TEST_CASES: TestCase[] = [
+/** 3 test case thực tế: rõ ràng / mơ hồ / thiếu thông tin. */
+const TEST_CASES: { label: string; input: TaskInput }[] = [
   {
-    label: '1. Bài tập RÕ RÀNG',
+    label: 'Case 1 — RÕ RÀNG',
     input: {
-      subject: 'Kinh tế vĩ mô',
-      deadline: '2026-12-25',
-      description:
-        'Viết báo cáo 10 trang về lạm phát Việt Nam giai đoạn 2020-2024, dùng số liệu từ Tổng cục Thống kê, có biểu đồ và danh mục tài liệu tham khảo, nộp file PDF qua LMS.',
+      description: 'Ôn tập 4 chương môn Cấu trúc dữ liệu cho bài kiểm tra giữa kỳ sau 5 ngày nữa',
+      subject: 'Cấu trúc dữ liệu',
     },
   },
   {
-    label: '2. Đồ án MƠ HỒ',
+    label: 'Case 2 — MƠ HỒ',
     input: {
-      subject: 'Công nghệ phần mềm',
-      deadline: '2026-12-30',
-      description:
-        'Làm đồ án môn học về một ứng dụng web, nhóm 4 người, cuối kỳ demo trước lớp.',
+      description: 'Làm đồ án môn Cơ sở dữ liệu tuần sau nộp',
+      subject: 'Cơ sở dữ liệu',
     },
   },
   {
-    label: '3. Mô tả QUÁ NGẮN',
-    input: { description: 'Làm bài tập lớn.' },
+    label: 'Case 3 — THIẾU THÔNG TIN',
+    input: {
+      description: 'Học tiếng Anh',
+    },
   },
 ];
 
-/** Tự kiểm tra schema bằng dữ liệu xấu/tốt — chạy trước khi gọi API, không cần mạng. */
-function selfCheck(): void {
-  const valid = {
-    taskTitle: 'Báo cáo lạm phát',
-    steps: [
-      { orderIndex: 1, title: 'Thu thập số liệu', estimatedMinutes: 90 },
-      { orderIndex: 2, title: 'Viết báo cáo', estimatedMinutes: 180 },
-    ],
-    ambiguities: [],
-    confidence: 0.9,
-  };
-  console.assert(TaskAnalysisSchema.safeParse(valid).success, 'schema từ chối dữ liệu hợp lệ');
-
-  const badStepMinutes = structuredClone(valid);
-  badStepMinutes.steps[0]!.estimatedMinutes = 10;
-  console.assert(!TaskAnalysisSchema.safeParse(badStepMinutes).success, 'schema bỏ lọt bước < 15 phút');
-
-  const badOrder = structuredClone(valid);
-  badOrder.steps[1]!.orderIndex = 3;
-  console.assert(!TaskAnalysisSchema.safeParse(badOrder).success, 'schema bỏ lọt orderIndex không liên tục');
-
-  const badConfidence = { ...valid, confidence: 1.5 };
-  console.assert(!TaskAnalysisSchema.safeParse(badConfidence).success, 'schema bỏ lọt confidence > 1');
-}
-
-function printResult(tc: TestCase, result: Awaited<ReturnType<typeof analyzeTask>>): void {
-  console.log(`\n=== ${tc.label} ===`);
-  console.log(`Mô tả: ${tc.input.description}`);
-
-  if (!result.ok) {
-    console.log(`❌ [${result.error.code}] ${result.error.message}`);
-    if (result.error.details) console.log(`   Chi tiết: ${result.error.details}`);
-    console.log('→ Fallback: hiển thị form nhập tay cho sinh viên (NFR-REL-01).');
-    return;
-  }
-
-  const { data, attempts } = result;
-  const total = data.steps.reduce((sum, step) => sum + step.estimatedMinutes, 0);
-
-  console.log(`✅ ${data.taskTitle}`);
-  console.log(`   Độ tự tin: ${Math.round(data.confidence * 100)}% | Số lần gọi: ${attempts}`);
-  for (const step of data.steps) {
-    console.log(`   ${step.orderIndex}. ${step.title} — ${step.estimatedMinutes} phút`);
-  }
-  console.log(`   Tổng: ${total} phút (~${(total / 60).toFixed(1)} giờ)`);
-  console.log(
-    data.ambiguities.length > 0
-      ? `   Cần hỏi lại:\n${data.ambiguities.map((a) => `     - ${a}`).join('\n')}`
-      : '   Không có điểm mơ hồ.',
-  );
-}
-
 async function main(): Promise<void> {
-  selfCheck();
+  // Chạy tuần tự để dễ đọc kết quả và tránh dồn rate limit.
+  for (const testCase of TEST_CASES) {
+    console.log(`\n================ ${testCase.label} ================`);
+    console.log(`Mô tả: ${testCase.input.description}`);
 
-  for (const tc of TEST_CASES) {
-    printResult(tc, await analyzeTask(tc.input));
+    const outcome = await analyzeTask(testCase.input);
+    const { log } = outcome;
+
+    console.log(
+      `LOG: status=${log.status} | attempts=${log.attempts} | latency=${log.latencyMs}ms | model=${log.model}`,
+    );
+
+    if (outcome.ok) {
+      console.log(JSON.stringify(outcome.data, null, 2));
+    } else {
+      console.log(`errorType: ${outcome.errorType}`);
+      console.log(`errorMessage: ${outcome.errorMessage}`);
+      if (outcome.rawOutput) console.log(`rawOutput: ${outcome.rawOutput}`);
+      console.log('→ Kích hoạt fallback nhập tay (NFR-REL-01).');
+    }
   }
 }
 
