@@ -1,0 +1,16 @@
+services:
+  db:
+    image: postgres:16
+    container_name: edumind-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: edumind
+      POSTGRES_PASSWORD: edumind
+      POSTGRES_DB: edumind
+    ports:
+      - "5432:5432"
+    volumes:
+      - edumind_pg:/var/lib/postgresql/data
+
+volumes:
+  edumind_pg:

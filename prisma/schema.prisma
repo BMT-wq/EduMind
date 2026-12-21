@@ -1,0 +1,282 @@
+// EduMind — conceptual data model (see docs/phase1/pack-1-0/02).
+// PostgreSQL 16. Sprint 1: schema + constraints only (no sprint-2 planner writes).
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum TaskStatus {
+  TODO
+  IN_PROGRESS
+  DONE
+  ARCHIVED
+}
+
+enum Priority {
+  LOW
+  MEDIUM
+  HIGH
+}
+
+enum TaskSource {
+  MANUAL
+}
+
+enum CalendarEventType {
+  CLASS
+  WORK
+  PERSONAL_FIXED
+  SLEEP
+  MEAL
+  OTHER_LOCKED
+}
+
+enum CalendarEventStatus {
+  FIXED
+  LOCKED
+  ARCHIVED
+}
+
+enum ScheduleVersionKind {
+  DRAFT
+  ACTIVE_SNAPSHOT
+}
+
+enum ScheduleVersionStatus {
+  DRAFT
+  ACTIVE
+  ARCHIVED
+  STALE
+  CONFLICT
+}
+
+enum ScheduleBlockStatus {
+  DRAFT
+  ACTIVE
+  COMPLETED
+  MISSED
+  ARCHIVED
+}
+
+enum BlockOrigin {
+  ENGINE
+  USER_MANUAL
+}
+
+enum ActorType {
+  USER
+  SYSTEM
+  AI_PLANNER
+}
+
+model User {
+  id           String   @id @default(uuid()) @db.Uuid
+  email        String   @unique
+  passwordHash String
+  status       String   @default("ACTIVE")
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  profile          UserProfile?
+  tasks            Task[]
+  calendarEvents   CalendarEvent[]
+  scheduleVersions ScheduleVersion[]
+  scheduleBlocks   ScheduleBlock[]
+  notifications    Notification[]
+  activityLogs        ActivityLog[]
+  refreshSessions     RefreshSession[]
+  passwordResetTokens PasswordResetToken[]
+
+  @@map("user")
+}
+
+model UserProfile {
+  id                             String   @id @default(uuid()) @db.Uuid
+  ownerId                        String   @unique @db.Uuid
+  displayName                    String?
+  timezone                       String   @default("Asia/Ho_Chi_Minh")
+  sleepStart                     String   @default("23:00") // "HH:mm" local
+  sleepEnd                       String   @default("06:00") // "HH:mm" local; end < start => crosses midnight
+  preferredStudyWindows          Json?
+  subjects                       Json?
+  goals                          String?
+  defaultBufferMinutes           Int      @default(15)
+  maxContinuousStudyMinutes      Int      @default(90)
+  breakMinutes                   Int      @default(10)
+  minChunkMinutes                Int      @default(30)
+  maxTaskMinutes                 Int      @default(2400)
+  dailyLoadWarningHours          Int      @default(8)
+  dailyLoadStrongWarningHours    Int      @default(10)
+  planningStateRevision          Int      @default(0)
+  createdAt                      DateTime @default(now())
+  updatedAt                      DateTime @updatedAt
+
+  owner User @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+
+  @@map("user_profile")
+}
+
+model Task {
+  id               String     @id @default(uuid()) @db.Uuid
+  ownerId          String     @db.Uuid
+  title            String
+  subject          String?
+  deadlineAt       DateTime
+  estimatedMinutes Int
+  priority         Priority   @default(MEDIUM)
+  status           TaskStatus @default(TODO)
+  source           TaskSource @default(MANUAL)
+  completedAt      DateTime?
+  actualMinutes    Int?
+  createdAt        DateTime   @default(now())
+  updatedAt        DateTime   @updatedAt
+
+  owner          User            @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  scheduleBlocks ScheduleBlock[]
+
+  @@index([ownerId, status])
+  @@map("task")
+}
+
+model CalendarEvent {
+  id                     String              @id @default(uuid()) @db.Uuid
+  ownerId                String              @db.Uuid
+  recurrenceParentId     String?             @db.Uuid
+  originalStartAt        DateTime?
+  isExceptionCancelled   Boolean             @default(false)
+  title                  String
+  type                   CalendarEventType
+  isLocked               Boolean             @default(false)
+  bufferOverrideMinutes  Int?
+  startAt                DateTime
+  endAt                  DateTime
+  recurrenceRule         String?
+  status                 CalendarEventStatus @default(FIXED)
+  createdAt              DateTime            @default(now())
+  updatedAt              DateTime            @updatedAt
+
+  owner    User            @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  parent   CalendarEvent?  @relation("RecurrenceException", fields: [recurrenceParentId], references: [id], onDelete: SetNull)
+  children CalendarEvent[] @relation("RecurrenceException")
+
+  @@index([ownerId, startAt])
+  @@unique([ownerId, recurrenceParentId, originalStartAt], map: "calendar_event_exception_unique")
+  @@map("calendar_event")
+}
+
+model ScheduleVersion {
+  id                    String                @id @default(uuid()) @db.Uuid
+  ownerId               String                @db.Uuid
+  versionNumber         Int
+  kind                  ScheduleVersionKind
+  status                ScheduleVersionStatus
+  basedOnVersionId      String?               @db.Uuid
+  restoredFromVersionId String?               @db.Uuid
+  basePlanningRevision  Int
+  idempotencyKey        String?
+  trigger               String
+  warnings              Json?
+  conflicts             Json?
+  acknowledgedWarnings  Json?
+  confirmedAt           DateTime?
+  createdAt             DateTime              @default(now())
+  updatedAt             DateTime              @updatedAt
+
+  owner  User            @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  blocks ScheduleBlock[]
+
+  @@unique([ownerId, versionNumber], map: "schedule_version_number_unique")
+  @@unique([ownerId, idempotencyKey], map: "schedule_version_idempotency_unique")
+  @@map("schedule_version")
+}
+
+model ScheduleBlock {
+  id              String              @id @default(uuid()) @db.Uuid
+  ownerId         String              @db.Uuid
+  versionId       String              @db.Uuid
+  taskId          String?             @db.Uuid
+  startAt         DateTime
+  endAt           DateTime
+  blockStatus     ScheduleBlockStatus @default(DRAFT)
+  origin          BlockOrigin         @default(ENGINE)
+  isManuallyEdited Boolean            @default(false)
+  reasonText      String?
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
+
+  owner   User           @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  version ScheduleVersion @relation(fields: [versionId], references: [id], onDelete: Cascade)
+  task    Task?          @relation(fields: [taskId], references: [id], onDelete: SetNull)
+
+  @@index([ownerId, versionId])
+  @@map("schedule_block")
+}
+
+model Notification {
+  id          String    @id @default(uuid()) @db.Uuid
+  ownerId     String    @db.Uuid
+  type        String
+  title       String
+  body        String
+  scheduledAt DateTime?
+  readAt      DateTime?
+  status      String    @default("PENDING")
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  owner User @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+
+  @@index([ownerId, status])
+  @@map("notification")
+}
+
+model ActivityLog {
+  id         String    @id @default(uuid()) @db.Uuid
+  ownerId    String    @db.Uuid
+  actorType  ActorType
+  action     String
+  entityType String
+  entityId   String?   @db.Uuid
+  beforeData Json?
+  afterData  Json?
+  reason     String?
+  createdAt  DateTime  @default(now())
+
+  owner User @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+
+  @@index([ownerId, createdAt])
+  @@map("activity_log")
+}
+
+model RefreshSession {
+  id        String    @id @default(uuid()) @db.Uuid
+  ownerId   String    @db.Uuid
+  tokenHash String    @unique
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  owner User @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+
+  @@index([ownerId])
+  @@map("refresh_session")
+}
+
+model PasswordResetToken {
+  id        String    @id @default(uuid()) @db.Uuid
+  ownerId   String    @db.Uuid
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  owner User @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+
+  @@index([ownerId])
+  @@map("password_reset_token")
+}
