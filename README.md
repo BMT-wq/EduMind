@@ -180,6 +180,13 @@ npx tsc --noEmit      # type-check strict
 npm run build         # production build
 ```
 
+> **Lưu ý build production:** không export toàn bộ `.env` (có `NODE_ENV="development"`) vào shell trước khi chạy build, vì Next.js sẽ dùng nhầm môi trường dev và lỗi prerender `/500`. Chạy trong shell sạch chỉ có `DATABASE_URL`, hoặc đặt tạm `NODE_ENV=production` cho lệnh build:
+>
+> ```bash
+> NODE_ENV=production npm run build
+> # PowerShell: $env:NODE_ENV = "production"; npm.cmd run build
+> ```
+
 **Kết quả hiện tại:** `30 passed` (engine, validation, timezone, recurrence, auth guard, isolation) · `8 skipped` (integration cần `DATABASE_URL`).
 
 Bộ test bao phủ các mã kiểm thử chính:

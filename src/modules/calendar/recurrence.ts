@@ -54,6 +54,7 @@ export function expandRecurrence(
   timezone: string,
 ): EffectiveOccurrence[] {
   const parents = events.filter((e) => e.recurrenceParentId === null && e.status !== "ARCHIVED");
+  const parentById = new Map(parents.map((p) => [p.id, p]));
   const exceptions = new Map<string, CalendarEventLike>();
   for (const e of events) {
     if (e.recurrenceParentId && e.originalStartAt) {
@@ -64,6 +65,22 @@ export function expandRecurrence(
   const result: EffectiveOccurrence[] = [];
   const overlapsWindow = (start: Date, end: Date) =>
     end.getTime() > windowStart.getTime() && start.getTime() < windowEnd.getTime();
+  const pushException = (exception: CalendarEventLike, parentId: string) => {
+    if (exception.status === "ARCHIVED" || exception.isExceptionCancelled) return;
+    if (!overlapsWindow(exception.startAt, exception.endAt)) return;
+    result.push({
+      sourceEventId: exception.id,
+      parentEventId: parentId,
+      title: exception.title,
+      type: exception.type,
+      isLocked: exception.isLocked,
+      status: exception.status,
+      bufferOverrideMinutes: exception.bufferOverrideMinutes,
+      startAt: exception.startAt,
+      endAt: exception.endAt,
+      isException: true,
+    });
+  };
 
   for (const parent of parents) {
     const durationMs = parent.endAt.getTime() - parent.startAt.getTime();
@@ -102,22 +119,7 @@ export function expandRecurrence(
           const occEnd = new Date(occStart.getTime() + durationMs);
           if (overlapsWindow(occStart, occEnd)) {
             const exception = exceptions.get(`${parent.id}|${occStart.getTime()}`);
-            if (exception) {
-              if (exception.status !== "ARCHIVED" && !exception.isExceptionCancelled) {
-                result.push({
-                  sourceEventId: exception.id,
-                  parentEventId: parent.id,
-                  title: exception.title,
-                  type: exception.type,
-                  isLocked: exception.isLocked,
-                  status: exception.status,
-                  bufferOverrideMinutes: exception.bufferOverrideMinutes,
-                  startAt: exception.startAt,
-                  endAt: exception.endAt,
-                  isException: true,
-                });
-              }
-            } else {
+            if (!exception) {
               result.push({
                 sourceEventId: parent.id,
                 parentEventId: parent.id,
@@ -136,6 +138,16 @@ export function expandRecurrence(
       }
       day = addLocalDays(day, 1, timezone);
     }
+  }
+
+  // Exceptions are emitted by their actual moved time, even if their original
+  // occurrence was outside this window.
+  for (const exception of exceptions.values()) {
+    const parent = exception.recurrenceParentId
+      ? parentById.get(exception.recurrenceParentId)
+      : undefined;
+    if (!parent || !parent.recurrenceRule) continue;
+    pushException(exception, parent.id);
   }
 
   return result.sort((a, b) => a.startAt.getTime() - b.startAt.getTime());

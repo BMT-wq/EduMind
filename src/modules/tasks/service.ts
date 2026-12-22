@@ -3,6 +3,7 @@ import { prisma } from "@/shared/db";
 import { notFound, unprocessable } from "@/shared/errors";
 import { startOfLocalWeek, addLocalDays } from "@/shared/time";
 import { bumpPlanningRevision } from "@/modules/profile/service";
+import { appendActivityLog } from "@/modules/activity-log/repo";
 import type { CreateTaskInput, UpdateTaskInput } from "./validation";
 
 export type TaskRecord = Task;
@@ -82,16 +83,14 @@ export async function archiveTask(ownerId: string, id: string): Promise<TaskReco
       data: { status: "ARCHIVED" },
     });
     await bumpPlanningRevision(tx, ownerId);
-    await tx.activityLog.create({
-      data: {
-        ownerId,
-        actorType: "USER",
-        action: "ARCHIVE_TASK",
-        entityType: "TASK",
-        entityId: existing.id,
-        beforeData: { status: existing.status },
-        afterData: { status: "ARCHIVED" },
-      },
+    await appendActivityLog(tx, {
+      ownerId,
+      actorType: "USER",
+      action: "ARCHIVE_TASK",
+      entityType: "TASK",
+      entityId: existing.id,
+      beforeData: { status: existing.status },
+      afterData: { status: "ARCHIVED" },
     });
     return task;
   });

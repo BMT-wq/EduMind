@@ -204,13 +204,14 @@ export function planSchedule(input: EngineInput): EngineResult {
   const { profile } = input;
   const tz = profile.timezone;
   const blocked = buildBlockedIntervals(input);
-  const freeSlots = subtractIntervals(
+  const baseFreeSlots = subtractIntervals(
     [{ start: input.windowStart, end: input.windowEnd }],
     blocked,
   );
 
   const sortedTasks = [...input.tasks].sort(compareTasks);
   const blocks: PlannedBlock[] = [];
+  const reservedBreaks: Interval[] = [];
   const conflicts: EngineResult["conflicts"] = [];
 
   for (const task of sortedTasks) {
@@ -224,22 +225,17 @@ export function planSchedule(input: EngineInput): EngineResult {
       continue;
     }
 
+    // Earlier tasks' blocks and scheduled breaks are unavailable to later tasks.
+    const freeSlots = subtractIntervals(baseFreeSlots, [
+      ...blocks.map((b) => ({ start: b.start, end: b.end })),
+      ...reservedBreaks,
+    ]);
+
     for (const slot of freeSlots) {
       let cursor = Math.max(slot.start.getTime(), input.now.getTime());
       const latestEnd = Math.min(slot.end.getTime(), task.deadlineAt.getTime());
 
       while (remaining > 0 && cursor < latestEnd) {
-        // Skip over regions already occupied by earlier-placed blocks (higher-priority tasks).
-        const sortedPlaced = [...blocks].sort((a, b) => a.start.getTime() - b.start.getTime());
-        for (const placed of sortedPlaced) {
-          if (
-            placed.start.getTime() <= cursor &&
-            placed.end.getTime() > cursor
-          ) {
-            cursor = placed.end.getTime();
-          }
-        }
-        if (cursor >= latestEnd) break;
         const usable = Math.floor((latestEnd - cursor) / MINUTE_MS);
         if (usable <= 0) break;
 
@@ -256,7 +252,9 @@ export function planSchedule(input: EngineInput): EngineResult {
         // reset the counter, and keep trying instead of recording a conflict.
         if (allowed < profile.minChunkMinutes && remaining >= profile.minChunkMinutes) {
           if (usable - profile.breakMinutes >= profile.minChunkMinutes) {
+            const breakStart = new Date(cursor);
             cursor += profile.breakMinutes * MINUTE_MS;
+            reservedBreaks.push({ start: breakStart, end: new Date(cursor) });
             continue;
           }
           break;
@@ -279,8 +277,16 @@ export function planSchedule(input: EngineInput): EngineResult {
         }
 
         if (planned < profile.minChunkMinutes) {
-          // Try the next free slot; conflict is only recorded after all slots.
-          break;
+          // A task shorter than minChunk may still be placed whole (min_chunk is for splitting larger tasks).
+          const isWholeSmallTask =
+            task.estimatedMinutes < profile.minChunkMinutes &&
+            remaining === task.estimatedMinutes &&
+            planned === remaining &&
+            !blocks.some((b) => b.taskId === task.id);
+          if (!isWholeSmallTask) {
+            // Try the next free slot; conflict is only recorded after all slots.
+            break;
+          }
         }
 
         const start = new Date(cursor);

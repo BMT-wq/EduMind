@@ -3,6 +3,7 @@ import { prisma } from "@/shared/db";
 import { conflict, notFound, unprocessable } from "@/shared/errors";
 import { fromLocalParts, resolveOvernightTimes } from "@/shared/time";
 import { bumpPlanningRevision, getOrCreateProfile } from "@/modules/profile/service";
+import { appendActivityLog } from "@/modules/activity-log/repo";
 import { expandRecurrence, type CalendarEventLike } from "./recurrence";
 import type { CreateCalendarEventInput, UpdateCalendarEventInput } from "./validation";
 
@@ -293,16 +294,14 @@ export async function archiveCalendarEvent(ownerId: string, id: string): Promise
       data: { status: "ARCHIVED" },
     });
     await bumpPlanningRevision(tx, ownerId);
-    await tx.activityLog.create({
-      data: {
-        ownerId,
-        actorType: "USER",
-        action: "ARCHIVE_CALENDAR_EVENT",
-        entityType: "CALENDAR_EVENT",
-        entityId: existing.id,
-        beforeData: { status: existing.status },
-        afterData: { status: "ARCHIVED" },
-      },
+    await appendActivityLog(tx, {
+      ownerId,
+      actorType: "USER",
+      action: "ARCHIVE_CALENDAR_EVENT",
+      entityType: "CALENDAR_EVENT",
+      entityId: existing.id,
+      beforeData: { status: existing.status },
+      afterData: { status: "ARCHIVED" },
     });
     return event;
   });

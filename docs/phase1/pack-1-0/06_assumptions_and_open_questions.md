@@ -32,7 +32,7 @@
 
 | ID | Vấn đề | Nguồn | Tác động | Trạng thái / Đề xuất xử lý |
 |---|---|---|---|---|
-| C-01 | **Story 2 (Mục 10) khuyết AC nguyên văn trong bản trích yếu tài liệu gốc hiện có.** Tài liệu gốc EduMind **có xuất hiện mô tả Story 2 (Conflict Rescheduling)** với câu chữ *"tự động tính toán lại... cập nhật timeline mới"*, *"Đã điều chỉnh lịch học..."* — nhưng chỉ là mô tả ngắn, không phải acceptance criteria đầy đủ. | `EDUMIND_PROJECT_CONTEXT.md` mục 5.2, 8.2 + mô tả Conflict Rescheduling trong tài liệu gốc | Câu chữ "tự động..."/thì quá khứ dễ bị hiểu thành auto-apply. | **CHƯA CÓ AC NGUYÊN VĂN.** Quyết định **`A-05` (100% Draft → Confirm) của PM được ưu tiên tuyệt đối**: chặn auto-apply và thông báo thì quá khứ. Mọi điều chỉnh khi phát sinh việc đột xuất (tăng ca) phải tạo **bản nháp mới + diff Cũ/Mới + lý do + Xác nhận/Hủy**, không tự lưu đè. PM bổ sung AC Story 2 nguyên văn nếu muốn mở rộng sau GĐ1. |
+| C-01 | **Story 2 (Mục 10) khuyết AC nguyên văn trong bản trích yếu tài liệu gốc hiện có.** Tài liệu gốc EduMind **có xuất hiện mô tả Story 2 (Conflict Rescheduling)** với câu chữ *"tự động tính toán lại... cập nhật timeline mới"*, *"Đã điều chỉnh lịch học..."* — nhưng chỉ là mô tả ngắn, không phải acceptance criteria đầy đủ. | `EDUMIND_PROJECT_CONTEXT.md` mục 5.2, 8.2 + mô tả Conflict Rescheduling trong tài liệu gốc | Câu chữ "tự động..."/thì quá khứ dễ bị hiểu thành auto-apply. | **CHƯA CÓ AC NGUYÊN VĂN.** Quyết định **`A-05` (100% Draft → Confirm) của PM được ưu tiên tuyệt đối**: Story 2 trong MVP là **AI/Engine đề xuất bản nháp → người dùng xem trước diff Cũ/Mới → xác nhận → mới áp dụng**. Chặn auto-apply và thông báo thì quá khứ. Mọi điều chỉnh khi phát sinh việc đột xuất (tăng ca) phải tạo **bản nháp mới + diff Cũ/Mới + lý do + Xác nhận/Hủy**, không tự lưu đè. PM bổ sung AC Story 2 nguyên văn nếu muốn mở rộng sau GĐ1. |
 | C-02 | Phạm vi MVP mâu thuẫn: Mục 9 gộp Smart Planner + Knowledge Hub; Mục 12 MoSCoW xếp Knowledge Hub là Should-have; Mục 22 đẩy sang GĐ2. | Context mục 8.1 | Rủi ro làm quá scope. | Đã chốt theo MoSCoW/GĐ1: **KHÔNG** đưa Knowledge Hub/RAG vào GĐ1. |
 | C-03 | **Mục 14.2 (Soft Constraints) bị khuyết trong tài liệu nguồn.** Nội dung soft constraints trong Pack 1.0 là suy luận thiết kế. | Tài liệu nguồn / yêu cầu refine | Có thể lệch kỳ vọng PM. | Giữ nhãn **`[GIẢ ĐỊNH — CẦN ĐỐI CHIẾU MỤC 14.2 KHUYẾT TRONG TÀI LIỆU NGUỒN]`** ở `03`; dùng `A-01 → A-04` làm **chuẩn kiểm thử Gate 2**. PM xác nhận/bổ sung sau. |
 | C-04 | Ngưỡng "8–10 giờ/ngày" chưa chốt con số duy nhất; buffer 15 phút chưa được xác nhận trong tài liệu nguồn. | Context mục 6.2/8 | Logic cảnh báo/slot khác nhau. | Đã được PM duyệt làm chuẩn tạm Gate 2 qua `A-01`, `A-02` (vẫn cần chốt cuối khi triển khai). |
@@ -43,7 +43,7 @@
 ## 3) Câu hỏi mở cần PM trả lời (ưu tiên)
 
 ### Phạm vi & nghiệp vụ
-1. Bổ sung **Story 2** nguyên văn (điều chỉnh lịch đột xuất): actor, trigger, acceptance criteria? (đang áp dụng quy tắc tạm A-05).
+1. Bổ sung **Story 2** nguyên văn (điều chỉnh lịch đột xuất) nếu PM muốn mở rộng sau GĐ1: actor, trigger, acceptance criteria? Trong MVP áp dụng `A-05`: AI/Engine chỉ đề xuất bản nháp, người dùng xác nhận trước khi áp dụng (100% Draft → Confirm).
 2. Chốt cuối **ngưỡng quá tải ngày** (8h/10h/2 mức) khi triển khai.
 3. Chốt cuối **buffer 15 phút** và cơ chế `buffer_override_minutes` theo event.
 4. Có cho phép **tự động dời task chưa khóa** sau khi user bật công tắc (Q4-B) hay giữ 100% confirm (Q4-A)?
