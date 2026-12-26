@@ -1,8 +1,17 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { localDateKey } from "@/shared/time";
+import {
+  DraftScreen,
+  HistoryScreen,
+  NotificationsPanel,
+  type HistoryData,
+  type HistoryVersion,
+  type NotificationDto,
+  type PlannerDraftView,
+} from "@/components/planner-panel";
 
 type TaskDto = {
   id: string;
@@ -93,7 +102,7 @@ function formatTime(iso: string, timezone: string) {
     timeZone: timezone,
     hour: "2-digit",
     minute: "2-digit",
-    hour12: false,
+    hourCycle: "h23",
   }).format(new Date(iso));
 }
 
@@ -105,16 +114,43 @@ function formatDateTime(iso: string, timezone: string) {
     year: "numeric",
     hour: "2-digit",
     minute: "2-digit",
-    hour12: false,
+    hourCycle: "h23",
   }).format(new Date(iso));
 }
 
 export function Workspace(props: Props) {
   const { user, timezone, weekLabel, days, profile, tasks, events, occurrences } = props;
   const router = useRouter();
-  const [tab, setTab] = useState<"plan" | "week" | "settings">("plan");
+  const [tab, setTab] = useState<
+    "plan" | "week" | "settings" | "draft" | "history" | "notifications"
+  >("plan");
   const [error, setError] = useState("");
   const [toast, setToast] = useState("");
+  const [showUndoToast, setShowUndoToast] = useState(false);
+
+  // Planner / Screen 3 state
+  const [draftView, setDraftView] = useState<PlannerDraftView | null>(null);
+  const [generating, setGenerating] = useState(false);
+  const [progressStep, setProgressStep] = useState(0);
+  const [plannerError, setPlannerError] = useState("");
+  const [plannerNotice, setPlannerNotice] = useState("");
+  const [staleDraft, setStaleDraft] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const abortRef = useRef<AbortController | null>(null);
+  const seqRef = useRef(0);
+  const confirmKeyRef = useRef<{ draftId: string; key: string } | null>(null);
+  const progressTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  // Screen 4 state
+  const [historyData, setHistoryData] = useState<HistoryData | null>(null);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState("");
+  const [restoreBusyId, setRestoreBusyId] = useState<string | null>(null);
+
+  // Notifications state
+  const [notifications, setNotifications] = useState<NotificationDto[]>([]);
+  const [notificationsLoading, setNotificationsLoading] = useState(false);
+  const [notificationsError, setNotificationsError] = useState("");
 
   // Task form state
   const [taskTitle, setTaskTitle] = useState("");
@@ -226,6 +262,251 @@ export function Workspace(props: Props) {
     router.refresh();
   }
 
+  function stopProgressTimer() {
+    if (progressTimerRef.current) {
+      clearInterval(progressTimerRef.current);
+      progressTimerRef.current = null;
+    }
+  }
+
+  function cancelWait() {
+    abortRef.current?.abort();
+    seqRef.current += 1;
+    stopProgressTimer();
+    setGenerating(false);
+    setPlannerNotice("Đã hủy chờ. Lịch hiện tại vẫn được giữ nguyên.");
+  }
+
+  async function generateDraft() {
+    abortRef.current?.abort();
+    seqRef.current += 1;
+    const seq = seqRef.current;
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setGenerating(true);
+    setProgressStep(0);
+    setPlannerError("");
+    setPlannerNotice("");
+    setStaleDraft(false);
+    setTab("draft");
+    stopProgressTimer();
+    progressTimerRef.current = setInterval(() => {
+      setProgressStep((s) => Math.min(s + 1, 2));
+    }, 700);
+    try {
+      const res = await fetch("/api/planner/draft", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+        signal: controller.signal,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (controller.signal.aborted || seq !== seqRef.current) return;
+      if (!res.ok) {
+        setPlannerError(
+          data?.error?.message ??
+            "Không thể tạo đề xuất lúc này. Lịch hiện tại của bạn vẫn an toàn và chưa bị thay đổi. Vui lòng thử lại sau ít phút.",
+        );
+        return;
+      }
+      setDraftView(data as PlannerDraftView);
+      setToast("");
+    } catch (err) {
+      if (
+        (err instanceof Error && err.name === "AbortError") ||
+        controller.signal.aborted ||
+        seq !== seqRef.current
+      ) {
+        return;
+      }
+      setPlannerError(
+        "Không thể tạo đề xuất lúc này. Lịch hiện tại của bạn vẫn an toàn và chưa bị thay đổi. Vui lòng thử lại sau ít phút.",
+      );
+    } finally {
+      if (seq === seqRef.current) {
+        setGenerating(false);
+        stopProgressTimer();
+      }
+    }
+  }
+
+  async function confirmDraft(acknowledged: boolean) {
+    const draft = draftView?.draft;
+    if (!draft || confirming) return;
+    if (!confirmKeyRef.current || confirmKeyRef.current.draftId !== draft.id) {
+      confirmKeyRef.current = {
+        draftId: draft.id,
+        key: typeof crypto !== "undefined" && "randomUUID" in crypto
+          ? crypto.randomUUID()
+          : `confirm-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+      };
+    }
+    setConfirming(true);
+    setPlannerError("");
+    setPlannerNotice("");
+    try {
+      const res = await fetch("/api/planner/confirm", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          draftId: draft.id,
+          expectedBaseVersionId: draft.basedOnVersionId,
+          expectedPlanningRevision: draftView?.profileRevision ?? draft.basePlanningRevision,
+          idempotencyKey: confirmKeyRef.current.key,
+          acknowledgedWarnings: acknowledged,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const code = data?.error?.code;
+        if (res.status === 409 && code === "STALE_DRAFT") {
+          setStaleDraft(true);
+          setPlannerNotice("");
+          return;
+        }
+        if (res.status === 409 && code === "DRAFT_ALREADY_PROCESSED") {
+          setStaleDraft(true);
+          return;
+        }
+        setPlannerError(data?.error?.message ?? "Không thể áp dụng lịch lúc này. Lịch hiện tại vẫn được giữ nguyên.");
+        return;
+      }
+      setToast(`Đã áp dụng lịch học mới #${data?.version?.versionNumber ?? ""}.`);
+      setShowUndoToast(true);
+      setDraftView(null);
+      confirmKeyRef.current = null;
+      setTab("week");
+      router.refresh();
+    } catch {
+      setPlannerError("Không thể áp dụng lịch lúc này. Lịch hiện tại vẫn được giữ nguyên.");
+    } finally {
+      setConfirming(false);
+    }
+  }
+
+  function discardDraft() {
+    setDraftView(null);
+    setPlannerNotice("");
+    setStaleDraft(false);
+    setTab("week");
+  }
+
+  async function loadHistory() {
+    setHistoryLoading(true);
+    setHistoryError("");
+    try {
+      const res = await fetch("/api/planner/versions");
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setHistoryError(data?.error?.message ?? "Không thể tải lịch sử phiên bản.");
+        return;
+      }
+      setHistoryData(data as HistoryData);
+    } catch {
+      setHistoryError("Không thể tải lịch sử phiên bản.");
+    } finally {
+      setHistoryLoading(false);
+    }
+  }
+
+  async function openHistory() {
+    setTab("history");
+    await loadHistory();
+  }
+
+  async function restoreVersion(version: HistoryVersion) {
+    if (restoreBusyId) return;
+    setRestoreBusyId(version.id);
+    setError("");
+    setToast("");
+    try {
+      const res = await fetch(`/api/planner/versions/${version.id}/restore`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          idempotencyKey:
+            typeof crypto !== "undefined" && "randomUUID" in crypto
+              ? crypto.randomUUID()
+              : `restore-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+          expectedBaseVersionId: historyData?.activeVersionId ?? null,
+          expectedPlanningRevision: historyData?.profileRevision ?? 0,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(data?.error?.message ?? "Không thể khôi phục phiên bản này.");
+        return;
+      }
+      if (data?.status === "draft") {
+        const draftId = data.version?.id;
+        const viewRes = await fetch(`/api/planner/draft?draftId=${encodeURIComponent(draftId)}`);
+        const viewData = await viewRes.json().catch(() => ({}));
+        if (viewRes.ok) {
+          setDraftView(viewData as PlannerDraftView);
+          setPlannerNotice(
+            `Không thể khôi phục trực tiếp từ #${version.versionNumber} vì lịch/dữ liệu hiện tại đã thay đổi. Hệ thống đã tạo bản nháp khôi phục để bạn xem trước.`,
+          );
+          setStaleDraft(false);
+          setPlannerError("");
+          setTab("draft");
+        } else {
+          setError(viewData?.error?.message ?? "Không thể mở bản nháp khôi phục.");
+        }
+        return;
+      }
+      const newNumber = data?.version?.versionNumber;
+      setToast(`Đã khôi phục từ #${version.versionNumber} sang phiên bản mới #${newNumber}.`);
+      setShowUndoToast(false);
+      await loadHistory();
+      router.refresh();
+    } catch {
+      setError("Không thể khôi phục phiên bản này.");
+    } finally {
+      setRestoreBusyId(null);
+    }
+  }
+
+  async function loadNotifications() {
+    setNotificationsLoading(true);
+    setNotificationsError("");
+    try {
+      const res = await fetch("/api/notifications");
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setNotificationsError(data?.error?.message ?? "Không thể tải thông báo. Vui lòng thử lại.");
+        return;
+      }
+      setNotifications((data?.notifications ?? []) as NotificationDto[]);
+    } catch {
+      setNotificationsError("Không thể tải thông báo. Vui lòng thử lại.");
+    } finally {
+      setNotificationsLoading(false);
+    }
+  }
+
+  async function openNotifications() {
+    setTab("notifications");
+    await loadNotifications();
+  }
+
+  async function markNotificationRead(id: string) {
+    const previous = notifications.find((n) => n.id === id);
+    if (!previous || previous.readAt) return;
+    setNotificationsError("");
+    setNotifications((prev) =>
+      prev.map((n) => (n.id === id ? { ...n, readAt: new Date().toISOString() } : n)),
+    );
+    try {
+      const res = await fetch(`/api/notifications/${id}`, { method: "PATCH" });
+      if (!res.ok) throw new Error("mark-read failed");
+    } catch {
+      setNotifications((prev) =>
+        prev.map((n) => (n.id === id ? { ...n, readAt: previous.readAt } : n)),
+      );
+      setNotificationsError("Không thể đánh dấu đã đọc. Vui lòng thử lại.");
+    }
+  }
+
   return (
     <div className="min-h-screen">
       <header className="border-b border-slate-200 bg-white">
@@ -243,38 +524,76 @@ export function Workspace(props: Props) {
 
       <main className="mx-auto max-w-6xl px-4 py-5">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             {(
               [
                 ["plan", "Nhiệm vụ & Lịch cố định"],
                 ["week", "Lịch tuần"],
+                ["draft", "Bản nháp"],
+                ["history", "Lịch sử"],
+                ["notifications", "Thông báo"],
                 ["settings", "Cài đặt"],
               ] as const
             ).map(([key, label]) => (
               <button
                 key={key}
                 className={tab === key ? "btn-primary" : "btn-secondary"}
-                onClick={() => setTab(key)}
+                onClick={() => {
+                  if (key === "history") {
+                    void openHistory();
+                  } else if (key === "notifications") {
+                    void openNotifications();
+                  } else if (key === "draft") {
+                    setTab("draft");
+                    if (!draftView && !generating) {
+                      void (async () => {
+                        const res = await fetch("/api/planner/draft").catch(() => null);
+                        if (res && res.ok) {
+                          const data = await res.json().catch(() => null);
+                          if (data) setDraftView(data as PlannerDraftView);
+                        }
+                      })();
+                    }
+                  } else {
+                    setTab(key);
+                  }
+                }}
               >
                 {label}
               </button>
             ))}
           </div>
-          <div className="flex items-center gap-3 text-sm text-slate-600">
+          <div className="flex flex-wrap items-center gap-3 text-sm text-slate-600">
             <span>
               Tuần này đã học: <strong>{((props.progressMinutes ?? 0) / 60).toFixed(1)} giờ</strong>
             </span>
             <button
-              className="btn-primary"
-              disabled
-              title="Sprint 2 — Planner draft chưa mở trong Sprint 1"
+              className="btn-primary touch-btn"
+              data-testid="generate-draft"
+              disabled={generating}
+              onClick={() => void generateDraft()}
             >
-              Đề xuất lịch tối ưu (Sprint 2)
+              {generating ? "Đang tạo bản nháp…" : "Đề xuất lịch tối ưu"}
             </button>
           </div>
         </div>
 
-        {toast && <p className="mb-3 rounded-md bg-emerald-50 px-3 py-2 text-sm text-emerald-700">{toast}</p>}
+        {toast && (
+          <div className="mb-3 flex flex-wrap items-center gap-2 rounded-md bg-emerald-50 px-3 py-2 text-sm text-emerald-700">
+            <span>{toast}</span>
+            {showUndoToast && (
+              <button
+                className="btn-secondary touch-btn"
+                onClick={() => {
+                  setShowUndoToast(false);
+                  void openHistory();
+                }}
+              >
+                Hoàn tác
+              </button>
+            )}
+          </div>
+        )}
         {error && <p className="mb-3 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>}
 
         {tab === "plan" && (
@@ -446,6 +765,51 @@ export function Workspace(props: Props) {
               </ul>
             </section>
           </div>
+        )}
+
+        {tab === "draft" && (
+          <DraftScreen
+            timezone={timezone}
+            view={draftView}
+            loading={generating}
+            step={progressStep}
+            error={plannerError}
+            stale={staleDraft}
+            notice={plannerNotice}
+            confirming={confirming}
+            onCancelWait={cancelWait}
+            onDiscard={discardDraft}
+            onRegenerate={() => void generateDraft()}
+            onConfirm={(acknowledged) => void confirmDraft(acknowledged)}
+            onPatched={(view) => {
+              setDraftView(view);
+              setPlannerError("");
+              setStaleDraft(false);
+            }}
+          />
+        )}
+
+        {tab === "history" && (
+          <HistoryScreen
+            timezone={timezone}
+            data={historyData}
+            loading={historyLoading}
+            error={historyError}
+            busyId={restoreBusyId}
+            onReload={() => void loadHistory()}
+            onRestore={(version) => void restoreVersion(version)}
+          />
+        )}
+
+        {tab === "notifications" && (
+          <NotificationsPanel
+            timezone={timezone}
+            notifications={notifications}
+            loading={notificationsLoading}
+            error={notificationsError}
+            onRetry={() => void loadNotifications()}
+            onMarkRead={(id) => void markNotificationRead(id)}
+          />
         )}
 
         {tab === "week" && (

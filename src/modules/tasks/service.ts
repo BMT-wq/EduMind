@@ -2,7 +2,7 @@ import type { Task } from "@prisma/client";
 import { prisma } from "@/shared/db";
 import { notFound, unprocessable } from "@/shared/errors";
 import { startOfLocalWeek, addLocalDays } from "@/shared/time";
-import { bumpPlanningRevision } from "@/modules/profile/service";
+import { bumpPlanningRevision, lockOwner } from "@/modules/profile/service";
 import { appendActivityLog } from "@/modules/activity-log/repo";
 import type { CreateTaskInput, UpdateTaskInput } from "./validation";
 
@@ -27,6 +27,7 @@ export async function createTask(ownerId: string, input: CreateTaskInput): Promi
     throw unprocessable("Deadline đã qua hoặc đúng giờ hiện tại, bạn hãy chọn lại thời gian phù hợp.", "DEADLINE_IN_PAST");
   }
   return prisma.$transaction(async (tx) => {
+    await lockOwner(tx, ownerId);
     const task = await tx.task.create({
       data: {
         ownerId,
@@ -47,27 +48,28 @@ export async function updateTask(
   id: string,
   input: UpdateTaskInput,
 ): Promise<TaskRecord> {
-  const existing = await getTask(ownerId, id);
   if (input.deadlineAt && input.deadlineAt.getTime() <= Date.now()) {
     throw unprocessable("Deadline đã qua hoặc đúng giờ hiện tại, bạn hãy chọn lại thời gian phù hợp.", "DEADLINE_IN_PAST");
   }
-  const data: Record<string, unknown> = {};
-  if (input.title !== undefined) data.title = input.title;
-  if (input.subject !== undefined) data.subject = input.subject;
-  if (input.deadlineAt !== undefined) data.deadlineAt = input.deadlineAt;
-  if (input.estimatedMinutes !== undefined) data.estimatedMinutes = input.estimatedMinutes;
-  if (input.priority !== undefined) data.priority = input.priority;
-  if (input.actualMinutes !== undefined) data.actualMinutes = input.actualMinutes;
-  if (input.status !== undefined) {
-    data.status = input.status;
-    if (input.status === "DONE" && existing.status !== "DONE") {
-      data.completedAt = new Date();
-    } else if (input.status !== "DONE") {
-      data.completedAt = null;
-    }
-  }
-
   return prisma.$transaction(async (tx) => {
+    await lockOwner(tx, ownerId);
+    const existing = await tx.task.findFirst({ where: { id, ownerId } });
+    if (!existing) throw notFound();
+    const data: Record<string, unknown> = {};
+    if (input.title !== undefined) data.title = input.title;
+    if (input.subject !== undefined) data.subject = input.subject;
+    if (input.deadlineAt !== undefined) data.deadlineAt = input.deadlineAt;
+    if (input.estimatedMinutes !== undefined) data.estimatedMinutes = input.estimatedMinutes;
+    if (input.priority !== undefined) data.priority = input.priority;
+    if (input.actualMinutes !== undefined) data.actualMinutes = input.actualMinutes;
+    if (input.status !== undefined) {
+      data.status = input.status;
+      if (input.status === "DONE" && existing.status !== "DONE") {
+        data.completedAt = new Date();
+      } else if (input.status !== "DONE") {
+        data.completedAt = null;
+      }
+    }
     const task = await tx.task.update({ where: { id: existing.id }, data });
     await bumpPlanningRevision(tx, ownerId);
     return task;
@@ -76,8 +78,10 @@ export async function updateTask(
 
 /** Soft-delete (ARCHIVED) so scheduling history stays intact; writes Activity Log. */
 export async function archiveTask(ownerId: string, id: string): Promise<TaskRecord> {
-  const existing = await getTask(ownerId, id);
   return prisma.$transaction(async (tx) => {
+    await lockOwner(tx, ownerId);
+    const existing = await tx.task.findFirst({ where: { id, ownerId } });
+    if (!existing) throw notFound();
     const task = await tx.task.update({
       where: { id: existing.id },
       data: { status: "ARCHIVED" },

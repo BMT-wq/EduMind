@@ -57,7 +57,11 @@ export function expandRecurrence(
   const parentById = new Map(parents.map((p) => [p.id, p]));
   const exceptions = new Map<string, CalendarEventLike>();
   for (const e of events) {
-    if (e.recurrenceParentId && e.originalStartAt) {
+    if (
+      e.recurrenceParentId &&
+      e.originalStartAt &&
+      (e.status !== "ARCHIVED" || e.isExceptionCancelled)
+    ) {
       exceptions.set(`${e.recurrenceParentId}|${e.originalStartAt.getTime()}`, e);
     }
   }

@@ -223,6 +223,7 @@ model Notification {
   type        String
   title       String
   body        String
+  groupCount  Int       @default(1)
   scheduledAt DateTime?
   readAt      DateTime?
   status      String    @default("PENDING")

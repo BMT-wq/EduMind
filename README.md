@@ -166,6 +166,7 @@ npm run dev
 |---|---|---|
 | `DATABASE_URL` | Chuỗi kết nối PostgreSQL | `postgresql://edumind:edumind@localhost:5432/edumind?schema=public` |
 | `NODE_ENV` | Môi trường chạy | `development` |
+| `TRUST_PROXY` | Chỉ đặt `"true"` sau đúng một reverse proxy ghi IP peer vào cuối `X-Forwarded-For`; xem [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) | bỏ trống (local) |
 
 Không có API key/secret thật trong repo. Giai đoạn 1 không tích hợp LLM.
 

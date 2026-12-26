@@ -57,8 +57,18 @@ export async function getOrCreateProfile(ownerId: string) {
   });
 }
 
+type Tx = Parameters<Parameters<typeof prisma.$transaction>[0]>[0];
+
+/**
+ * Serializes every scheduling/planning mutation for one owner. Must be the first
+ * statement in the transaction, before touching child rows (prevents deadlocks).
+ */
+export async function lockOwner(tx: Tx, ownerId: string): Promise<void> {
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('edumind-planning'), hashtext(${ownerId}))`;
+  await tx.userProfile.upsert({ where: { ownerId }, update: {}, create: { ownerId } });
+}
+
 export async function updateProfile(ownerId: string, input: UpdateProfileInput) {
-  await getOrCreateProfile(ownerId);
   const data = {
     ...(input.displayName !== undefined ? { displayName: input.displayName } : {}),
     ...(input.timezone !== undefined ? { timezone: input.timezone } : {}),
@@ -98,19 +108,19 @@ export async function updateProfile(ownerId: string, input: UpdateProfileInput) 
       : {}),
   };
 
-  const current = await prisma.userProfile.findUniqueOrThrow({ where: { ownerId } });
-  const merged = { ...current, ...data };
-  if (merged.minChunkMinutes > merged.maxContinuousStudyMinutes) {
-    throw unprocessable("Chunk tối thiểu không được lớn hơn thời gian học liên tục tối đa.");
-  }
-
-  return prisma.userProfile.update({
-    where: { ownerId },
-    data: { ...data, planningStateRevision: { increment: 1 } },
+  return prisma.$transaction(async (tx) => {
+    await lockOwner(tx, ownerId);
+    const current = await tx.userProfile.findUniqueOrThrow({ where: { ownerId } });
+    const merged = { ...current, ...data };
+    if (merged.minChunkMinutes > merged.maxContinuousStudyMinutes) {
+      throw unprocessable("Chunk tối thiểu không được lớn hơn thời gian học liên tục tối đa.");
+    }
+    return tx.userProfile.update({
+      where: { ownerId },
+      data: { ...data, planningStateRevision: { increment: 1 } },
+    });
   });
 }
-
-type Tx = Parameters<Parameters<typeof prisma.$transaction>[0]>[0];
 
 /** Increments planning_state_revision in the same transaction as any scheduling-data write (TC-22). */
 export async function bumpPlanningRevision(tx: Tx, ownerId: string): Promise<void> {

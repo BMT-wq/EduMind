@@ -2,8 +2,9 @@ import { Prisma, type CalendarEvent } from "@prisma/client";
 import { prisma } from "@/shared/db";
 import { conflict, notFound, unprocessable } from "@/shared/errors";
 import { fromLocalParts, resolveOvernightTimes } from "@/shared/time";
-import { bumpPlanningRevision, getOrCreateProfile } from "@/modules/profile/service";
+import { bumpPlanningRevision, lockOwner } from "@/modules/profile/service";
 import { appendActivityLog } from "@/modules/activity-log/repo";
+import { maybeCreateConflictDraft } from "@/modules/planner/service";
 import { expandRecurrence, type CalendarEventLike } from "./recurrence";
 import type { CreateCalendarEventInput, UpdateCalendarEventInput } from "./validation";
 
@@ -66,7 +67,9 @@ function toLike(e: CalendarEvent): CalendarEventLike {
   };
 }
 
-async function assertNoOverlap(params: {
+type Db = Prisma.TransactionClient | typeof prisma;
+
+async function assertNoOverlap(db: Db, params: {
   ownerId: string;
   timezone: string;
   startAt: Date;
@@ -77,7 +80,7 @@ async function assertNoOverlap(params: {
 }): Promise<void> {
   const { ownerId, timezone, startAt, endAt, recurrenceRule } = params;
   const exclude = new Set(params.excludeIds ?? []);
-  const all = await prisma.calendarEvent.findMany({ where: { ownerId } });
+  const all = await db.calendarEvent.findMany({ where: { ownerId } });
   const existing = all.filter((e) => !exclude.has(e.id)).map(toLike);
 
   const DAY = 24 * 60 * 60 * 1000;
@@ -143,17 +146,18 @@ export async function createCalendarEvent(
   ownerId: string,
   input: CreateCalendarEventInput,
 ): Promise<CalendarEvent> {
-  const profile = await getOrCreateProfile(ownerId);
-  const { startAt, endAt } = resolveEventTimes(input, profile.timezone);
-  const recurrenceRule = input.recurrenceRule ?? null;
-  await assertNoOverlap({
-    ownerId,
-    timezone: profile.timezone,
-    startAt,
-    endAt,
-    recurrenceRule,
-  });
-  return prisma.$transaction(async (tx) => {
+  const created = await prisma.$transaction(async (tx) => {
+    await lockOwner(tx, ownerId);
+    const profile = await tx.userProfile.findUniqueOrThrow({ where: { ownerId } });
+    const { startAt, endAt } = resolveEventTimes(input, profile.timezone);
+    const recurrenceRule = input.recurrenceRule ?? null;
+    await assertNoOverlap(tx, {
+      ownerId,
+      timezone: profile.timezone,
+      startAt,
+      endAt,
+      recurrenceRule,
+    });
     const event = await tx.calendarEvent.create({
       data: {
         ownerId,
@@ -170,6 +174,8 @@ export async function createCalendarEvent(
     await bumpPlanningRevision(tx, ownerId);
     return event;
   });
+  await maybeCreateConflictDraft(ownerId);
+  return created;
 }
 
 export async function updateCalendarEvent(
@@ -177,41 +183,44 @@ export async function updateCalendarEvent(
   id: string,
   input: UpdateCalendarEventInput,
 ): Promise<CalendarEvent> {
-  const existing = await getCalendarEvent(ownerId, id);
-  const profile = await getOrCreateProfile(ownerId);
-  const timezone = profile.timezone;
+  let updated: CalendarEvent;
+  try {
+    updated = await prisma.$transaction(async (tx) => {
+      await lockOwner(tx, ownerId);
+      const existing = await tx.calendarEvent.findFirst({ where: { id, ownerId } });
+      if (!existing) throw notFound();
+      const profile = await tx.userProfile.findUniqueOrThrow({ where: { ownerId } });
+      const timezone = profile.timezone;
 
-  if (input.scope === "THIS") {
-    if (!existing.recurrenceRule || existing.recurrenceParentId) {
-      throw unprocessable("Chỉ sửa một buổi được với sự kiện đang lặp.");
-    }
-    const originalStartAt = input.occurrenceStartAt!;
-    const touchesTime =
-      input.startAt !== undefined ||
-      input.endAt !== undefined ||
-      input.date !== undefined ||
-      input.startTime !== undefined ||
-      input.endTime !== undefined;
-    let startAt: Date;
-    let endAt: Date;
-    if (touchesTime) {
-      ({ startAt, endAt } = resolveEventTimes(input, timezone));
-    } else {
-      startAt = originalStartAt;
-      endAt = new Date(originalStartAt.getTime() + (existing.endAt.getTime() - existing.startAt.getTime()));
-    }
-    const isLocked = input.isLocked ?? existing.isLocked;
-    await assertNoOverlap({
-      ownerId,
-      timezone,
-      startAt,
-      endAt,
-      recurrenceRule: null,
-      ignoreParentOccurrence: { parentId: existing.id, originalStartAt },
-    });
-    try {
-      return await prisma.$transaction(async (tx) => {
-        const exception = await tx.calendarEvent.create({
+      if (input.scope === "THIS") {
+        if (!existing.recurrenceRule || existing.recurrenceParentId) {
+          throw unprocessable("Chỉ sửa một buổi được với sự kiện đang lặp.");
+        }
+        const originalStartAt = input.occurrenceStartAt!;
+        const touchesTime =
+          input.startAt !== undefined ||
+          input.endAt !== undefined ||
+          input.date !== undefined ||
+          input.startTime !== undefined ||
+          input.endTime !== undefined;
+        let startAt: Date;
+        let endAt: Date;
+        if (touchesTime) {
+          ({ startAt, endAt } = resolveEventTimes(input, timezone));
+        } else {
+          startAt = originalStartAt;
+          endAt = new Date(originalStartAt.getTime() + (existing.endAt.getTime() - existing.startAt.getTime()));
+        }
+        const isLocked = input.isLocked ?? existing.isLocked;
+        await assertNoOverlap(tx, {
+          ownerId,
+          timezone,
+          startAt,
+          endAt,
+          recurrenceRule: null,
+          ignoreParentOccurrence: { parentId: existing.id, originalStartAt },
+        });
+        const row = await tx.calendarEvent.create({
           data: {
             ownerId,
             recurrenceParentId: existing.id,
@@ -231,64 +240,66 @@ export async function updateCalendarEvent(
           },
         });
         await bumpPlanningRevision(tx, ownerId);
-        return exception;
-      });
-    } catch (error) {
-      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
-        throw conflict("Buổi lặp này đã có ngoại lệ được chỉnh sửa.", "RECURRENCE_EXCEPTION_DUPLICATE");
+        return row;
       }
-      throw error;
-    }
-  }
 
-  // scope ALL
-  const touchesTime =
-    input.startAt !== undefined ||
-    input.endAt !== undefined ||
-    input.date !== undefined ||
-    input.startTime !== undefined ||
-    input.endTime !== undefined;
-  const startAt = touchesTime ? resolveEventTimes(input, timezone).startAt : existing.startAt;
-  const endAt = touchesTime ? resolveEventTimes(input, timezone).endAt : existing.endAt;
-  const recurrenceRule =
-    input.recurrenceRule !== undefined ? input.recurrenceRule : existing.recurrenceRule;
-  const isLocked = input.isLocked ?? existing.isLocked;
+      // scope ALL
+      const touchesTime =
+        input.startAt !== undefined ||
+        input.endAt !== undefined ||
+        input.date !== undefined ||
+        input.startTime !== undefined ||
+        input.endTime !== undefined;
+      const startAt = touchesTime ? resolveEventTimes(input, timezone).startAt : existing.startAt;
+      const endAt = touchesTime ? resolveEventTimes(input, timezone).endAt : existing.endAt;
+      const recurrenceRule =
+        input.recurrenceRule !== undefined ? input.recurrenceRule : existing.recurrenceRule;
+      const isLocked = input.isLocked ?? existing.isLocked;
 
-  await assertNoOverlap({
-    ownerId,
-    timezone,
-    startAt,
-    endAt,
-    recurrenceRule,
-    excludeIds: [existing.id],
-  });
-
-  return prisma.$transaction(async (tx) => {
-    const event = await tx.calendarEvent.update({
-      where: { id: existing.id },
-      data: {
-        title: input.title ?? existing.title,
-        type: input.type ?? existing.type,
-        isLocked,
-        status: existing.status === "ARCHIVED" ? "ARCHIVED" : isLocked ? "LOCKED" : "FIXED",
-        bufferOverrideMinutes:
-          input.bufferOverrideMinutes !== undefined
-            ? input.bufferOverrideMinutes
-            : existing.bufferOverrideMinutes,
+      await assertNoOverlap(tx, {
+        ownerId,
+        timezone,
         startAt,
         endAt,
         recurrenceRule,
-      },
+        excludeIds: [existing.id],
+      });
+
+      const event = await tx.calendarEvent.update({
+        where: { id: existing.id },
+        data: {
+          title: input.title ?? existing.title,
+          type: input.type ?? existing.type,
+          isLocked,
+          status: existing.status === "ARCHIVED" ? "ARCHIVED" : isLocked ? "LOCKED" : "FIXED",
+          bufferOverrideMinutes:
+            input.bufferOverrideMinutes !== undefined
+              ? input.bufferOverrideMinutes
+              : existing.bufferOverrideMinutes,
+          startAt,
+          endAt,
+          recurrenceRule,
+        },
+      });
+      await bumpPlanningRevision(tx, ownerId);
+      return event;
     });
-    await bumpPlanningRevision(tx, ownerId);
-    return event;
-  });
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+      throw conflict("Buổi lặp này đã có ngoại lệ được chỉnh sửa.", "RECURRENCE_EXCEPTION_DUPLICATE");
+    }
+    throw error;
+  }
+  await maybeCreateConflictDraft(ownerId);
+  return updated;
 }
 
 /** Soft-deletes (ARCHIVED): no longer blocks slots, history kept. */
 export async function archiveCalendarEvent(ownerId: string, id: string): Promise<CalendarEvent> {
-  const existing = await getCalendarEvent(ownerId, id);
   return prisma.$transaction(async (tx) => {
+    await lockOwner(tx, ownerId);
+    const existing = await tx.calendarEvent.findFirst({ where: { id, ownerId } });
+    if (!existing) throw notFound();
     const event = await tx.calendarEvent.update({
       where: { id: existing.id },
       data: { status: "ARCHIVED" },

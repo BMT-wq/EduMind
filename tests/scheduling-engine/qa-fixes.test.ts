@@ -121,3 +121,74 @@ describe("QA EM-QA-002 Sprint 1 regressions", () => {
     expect(starts).toContain(at(22, 14, 0).getTime());
   });
 });
+
+describe("BUG-REC-ARCHIVED-01 archived recurrence exception", () => {
+  const parent: CalendarEventLike = {
+    id: "parent",
+    recurrenceParentId: null,
+    originalStartAt: null,
+    isExceptionCancelled: false,
+    title: "Lớp lặp",
+    type: "CLASS",
+    isLocked: true,
+    bufferOverrideMinutes: null,
+    startAt: at(14, 8, 0),
+    endAt: at(14, 10, 0),
+    recurrenceRule: "WEEKLY:MO",
+    status: "FIXED",
+  };
+  const exception = (overrides: Partial<CalendarEventLike>): CalendarEventLike => ({
+    ...parent,
+    id: "exc",
+    recurrenceParentId: "parent",
+    originalStartAt: at(21, 8, 0),
+    startAt: at(21, 8, 0),
+    endAt: at(21, 10, 0),
+    recurrenceRule: null,
+    ...overrides,
+  });
+  const expandForWeek = (events: CalendarEventLike[]) =>
+    expandRecurrence(events, at(21, 0, 0), at(28, 0, 0), TZ);
+
+  it("A: moved exception replaces the original occurrence", () => {
+    const result = expandForWeek([
+      parent,
+      exception({ id: "moved", startAt: at(21, 14, 0), endAt: at(21, 16, 0) }),
+    ]);
+    expect(result.map((o) => o.sourceEventId)).toEqual(["moved"]);
+    expect(result[0].startAt.getTime()).toBe(at(21, 14, 0).getTime());
+  });
+
+  it("B: cancelled exception hides the original occurrence and emits nothing", () => {
+    expect(expandForWeek([parent, exception({ isExceptionCancelled: true })])).toEqual([]);
+  });
+
+  it("C: ARCHIVED exception restores the original occurrence and is not emitted", () => {
+    const result = expandForWeek([parent, exception({ id: "archived", status: "ARCHIVED" })]);
+    expect(result).toHaveLength(1);
+    expect(result[0].sourceEventId).toBe("parent");
+    expect(result[0].startAt.getTime()).toBe(at(21, 8, 0).getTime());
+    expect(result[0].isException).toBe(false);
+  });
+
+  it("D: moved exception outside the recurrence window suppresses the original", () => {
+    const result = expandForWeek([
+      parent,
+      exception({ id: "moved-out", startAt: at(28, 8, 0), endAt: at(28, 10, 0) }),
+    ]);
+    expect(result).toEqual([]);
+  });
+
+  it("E: other weekly occurrences are unaffected", () => {
+    const result = expandRecurrence(
+      [parent, exception({ id: "moved", startAt: at(21, 14, 0), endAt: at(21, 16, 0) })],
+      at(14, 0, 0),
+      at(28, 0, 0),
+      TZ,
+    );
+    expect(result.map((o) => [o.sourceEventId, o.startAt.getTime()])).toEqual([
+      ["parent", at(14, 8, 0).getTime()],
+      ["moved", at(21, 14, 0).getTime()],
+    ]);
+  });
+});

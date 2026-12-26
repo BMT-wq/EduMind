@@ -11,7 +11,7 @@ export interface IExplanationPort {
     userSummary: string;
     draft: EngineResult;
     signal?: AbortSignal;
-  }): Promise<Array<{ taskId: string; text: string }>>;
+  }): Promise<unknown>;
 }
 
 export interface ScheduleVersionSnapshot {
